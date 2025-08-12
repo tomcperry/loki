@@ -1114,8 +1114,12 @@ dataobj:
       # CLI flag: -dataobj-consumer.sha-prefix-size
       [shaprefixsize: <int> | default = 2]
 
-    # The maximum amount of time to wait in seconds before flushing an object
-    # that is no longer receiving new writes
+    # The amount of time to wait to reach the target object size.
+    # CLI flag: -dataobj-consumer.flush-timeout
+    [flush_timeout: <duration> | default = 1h]
+
+    # The amount of time that a builder must be idle for its object to be
+    # flushed.
     # CLI flag: -dataobj-consumer.idle-flush-timeout
     [idle_flush_timeout: <duration> | default = 1h]
 

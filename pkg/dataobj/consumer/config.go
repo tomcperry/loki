@@ -11,6 +11,7 @@ import (
 type Config struct {
 	logsobj.BuilderConfig
 	UploaderConfig   uploader.Config `yaml:"uploader"`
+	FlushTimeout     time.Duration   `yaml:"flush_timeout"`
 	IdleFlushTimeout time.Duration   `yaml:"idle_flush_timeout"`
 }
 
@@ -29,5 +30,6 @@ func (cfg *Config) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) {
 	cfg.BuilderConfig.RegisterFlagsWithPrefix(prefix, f)
 	cfg.UploaderConfig.RegisterFlagsWithPrefix(prefix, f)
 
-	f.DurationVar(&cfg.IdleFlushTimeout, prefix+"idle-flush-timeout", 60*60*time.Second, "The maximum amount of time to wait in seconds before flushing an object that is no longer receiving new writes")
+	f.DurationVar(&cfg.FlushTimeout, prefix+"flush-timeout", 60*time.Minute, "The amount of time to wait to reach the target object size.")
+	f.DurationVar(&cfg.IdleFlushTimeout, prefix+"idle-flush-timeout", 60*time.Minute, "The amount of time that a builder must be idle for its object to be flushed.")
 }

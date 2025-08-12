@@ -41,11 +41,30 @@ type partitionProcessor struct {
 	bucket      objstore.Bucket
 	bufPool     *sync.Pool
 
-	// Idle stream handling
+	// Flushing is the process of creating a complete data object from the
+	// in-memory builders. There are currently three different reasons for
+	// a flush:
+	//
+	// 1. The builder has reached its target size.
+	// 2. The builder has not reached its target size, but needs to be flushed
+	//    as the flushTimeout has been exceeded. This ensures data objects
+	//    are created at a minimum rate even for low volume paritions.
+	// 3. The builder has not reached its target size and has not received
+	//    any writes within the idleFlushTimeout.
+	flushTimeout     time.Duration
 	idleFlushTimeout time.Duration
-	// The initial value is the zero time.
-	lastFlush    time.Time
+
+	// firstModified is used to know when flushTimeout is exceeded.
+	// The initial value is zero and must be reset to zero after each flush.
+	firstModified time.Time
+
+	// lastModified is used to know when idleFlushTimeout is exceeded.
+	// The initial value is zero and must be reset to zero after each flush.
 	lastModified time.Time
+
+	// lastFlushed tracks the time of the most recent flush. The initial value
+	// is zero.
+	lastFlushed time.Time
 
 	// Metrics
 	metrics *partitionOffsetMetrics
@@ -77,6 +96,7 @@ func newPartitionProcessor(
 	logger log.Logger,
 	reg prometheus.Registerer,
 	bufPool *sync.Pool,
+	flushTimeout time.Duration,
 	idleFlushTimeout time.Duration,
 	eventsProducerClient *kgo.Client,
 ) *partitionProcessor {
@@ -124,6 +144,7 @@ func newPartitionProcessor(
 		uploader:             uploader,
 		metastoreUpdater:     metastoreUpdater,
 		bufPool:              bufPool,
+		flushTimeout:         flushTimeout,
 		idleFlushTimeout:     idleFlushTimeout,
 		eventsProducerClient: eventsProducerClient,
 		clock:                quartz.NewReal(),
@@ -201,8 +222,6 @@ func (p *partitionProcessor) initBuilder() error {
 }
 
 func (p *partitionProcessor) flush() error {
-	minTime, maxTime := p.builder.TimeRange()
-
 	obj, closer, err := p.builder.Flush()
 	if err != nil {
 		level.Error(p.logger).Log("msg", "failed to flush builder", "err", err)
@@ -216,6 +235,7 @@ func (p *partitionProcessor) flush() error {
 		return err
 	}
 
+	minTime, maxTime := p.builder.TimeRange()
 	if err := p.metastoreUpdater.Update(p.ctx, objectPath, minTime, maxTime); err != nil {
 		level.Error(p.logger).Log("msg", "failed to update metastore", "err", err)
 		return err
@@ -226,7 +246,9 @@ func (p *partitionProcessor) flush() error {
 		return err
 	}
 
-	p.lastFlush = p.clock.Now()
+	p.firstModified = time.Time{}
+	p.lastModified = time.Time{}
+	p.lastFlushed = p.clock.Now()
 
 	return nil
 }
@@ -262,6 +284,8 @@ func (p *partitionProcessor) emitObjectWrittenEvent(objectPath string) error {
 }
 
 func (p *partitionProcessor) processRecord(record *kgo.Record) {
+	now := p.clock.Now()
+
 	// Update offset metric at the end of processing
 	defer p.metrics.updateOffset(record.Offset)
 
@@ -283,6 +307,13 @@ func (p *partitionProcessor) processRecord(record *kgo.Record) {
 	if err != nil {
 		level.Error(p.logger).Log("msg", "failed to decode record", "err", err)
 		return
+	}
+
+	if p.needsFlush() {
+		if err := p.flush(); err != nil {
+			level.Error(p.logger).Log("msg", "failed to flush stream", "err", err)
+			return
+		}
 	}
 
 	p.metrics.incAppendsTotal()
@@ -310,7 +341,10 @@ func (p *partitionProcessor) processRecord(record *kgo.Record) {
 		}
 	}
 
-	p.lastModified = p.clock.Now()
+	if p.firstModified.IsZero() {
+		p.firstModified = now
+	}
+	p.lastModified = now
 }
 
 func (p *partitionProcessor) commitRecords(record *kgo.Record) error {
@@ -350,13 +384,32 @@ func (p *partitionProcessor) idleFlush() (bool, error) {
 	return true, nil
 }
 
-// isIdle returns true if the partition has exceeded the idle flush timeout.
+// needsIdleFlush returns true if the partition has exceeded the idle flush
+// timeout and the builder has some data buffered.
 func (p *partitionProcessor) needsIdleFlush() bool {
-	if p.builder == nil {
+	// This is a safety check to make sure we never flush empty data objects.
+	// It should never happen that lastModified is non-zero while the builder
+	// is either uninitialized or empty.
+	if p.builder == nil || p.builder.GetEstimatedSize() == 0 {
 		return false
 	}
 	if p.lastModified.IsZero() {
 		return false
 	}
 	return p.clock.Since(p.lastModified) > p.idleFlushTimeout
+}
+
+// needsFlush returns true if the partition has exceeded either the flush
+// timeout and the builder has some data buffered.
+func (p *partitionProcessor) needsFlush() bool {
+	// This is a safety check to make sure we never flush empty data objects.
+	// It should never happen that firstModified is non-zero while the builder
+	// is either uninitialized or empty.
+	if p.builder == nil || p.builder.GetEstimatedSize() == 0 {
+		return false
+	}
+	if p.firstModified.IsZero() {
+		return false
+	}
+	return p.clock.Since(p.firstModified) > p.flushTimeout
 }
